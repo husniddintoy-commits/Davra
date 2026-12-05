@@ -30,16 +30,17 @@
     <textarea id="content" placeholder="Nima yangiliklar?" maxlength="1000" required></textarea>
     <button class="primary">Joylash</button>
   </form>
+  <p id="status" class="meta"></p>
   <div id="feed"></div>
 </main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
-const KEY = "davra-posts";
-let posts = [];
-try { posts = JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) {}
+// Shu ikki qatorga o'z Supabase ma'lumotlaringizni yozing
+const SUPABASE_URL = "BU_YERGA_PROJECT_URL";
+const SUPABASE_KEY = "BU_YERGA_PUBLISHABLE_KEY";
 
-function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(posts)); } catch (e) {}
-}
+const $ = id => document.getElementById(id);
+const status = text => { $("status").textContent = text; };
 
 // Matn textContent orqali qo'yiladi, shuning uchun yozilgan HTML kod ishlamaydi
 function el(tag, className, text) {
@@ -49,31 +50,66 @@ function el(tag, className, text) {
   return node;
 }
 
-function render() {
-  const feed = document.getElementById("feed");
+let visitor = Math.random().toString(36).slice(2) + Date.now();
+try {
+  visitor = localStorage.getItem("davra-visitor") || visitor;
+  localStorage.setItem("davra-visitor", visitor);
+} catch (e) {}
+
+let db = null;
+if (SUPABASE_URL.startsWith("https://")) db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+else status("Baza hali ulanmagan: koddagi SUPABASE_URL va SUPABASE_KEY ni to'ldiring.");
+
+async function add(table, row) {
+  if (!db) return false;
+  const { error } = await db.from(table).insert(row);
+  if (error) { status("Xatolik: " + error.message); return false; }
+  status("");
+  await load(true);
+  return true;
+}
+
+// Izoh yozilayotganda sahifa yangilanib, matn o'chib ketmasin
+const typing = () => [...document.querySelectorAll(".comment-form input")]
+  .some(i => i.value || i === document.activeElement);
+
+async function load(force) {
+  if (!db || (!force && typing())) return;
+  const { data, error } = await db.from("posts")
+    .select("*, comments(*), likes(visitor)")
+    .order("created_at", { ascending: false })
+    .limit(50);
+  if (error) return status("Xatolik: " + error.message);
+  if (!force && typing()) return;
+  // Boshqa postlarga yozilayotgan izohlarni saqlab qolamiz
+  const drafts = {};
+  document.querySelectorAll(".comment-form input").forEach(i => { drafts[i.dataset.post] = i.value; });
+  render(data, drafts);
+}
+
+function render(posts, drafts) {
+  const feed = $("feed");
   feed.replaceChildren();
   if (!posts.length) feed.append(el("p", "meta", "Hali post yo'q. Birinchi bo'lib yozing!"));
 
   posts.forEach(post => {
     const card = el("div", "card");
-    card.append(el("strong", "", post.author), el("div", "meta", post.date), el("p", "text", post.text));
+    card.append(el("strong", "", post.author),
+      el("div", "meta", new Date(post.created_at).toLocaleString()),
+      el("p", "text", post.content));
 
-    const actions = el("div", "actions");
-    const like = el("button", post.liked ? "liked" : "", "❤ Layk: " + (post.liked ? 1 : 0));
-    like.onclick = () => { post.liked = !post.liked; save(); render(); };
-    const remove = el("button", "", "O'chirish");
-    remove.onclick = () => {
-      if (confirm("Post o'chirilsinmi?")) {
-        posts = posts.filter(p => p !== post);
-        save(); render();
-      }
+    const liked = post.likes.some(l => l.visitor === visitor);
+    const like = el("button", liked ? "liked" : "", "\u2764 Layk: " + post.likes.length);
+    like.disabled = liked;
+    like.onclick = async () => {
+      like.disabled = true;
+      if (!await add("likes", { post_id: post.id, visitor })) like.disabled = false;
     };
-    actions.append(like, el("span", "meta", "Izohlar: " + post.comments.length), remove);
-    card.append(actions);
+    card.append(like);
 
-    post.comments.forEach(c => {
+    post.comments.sort((a, b) => a.id - b.id).forEach(c => {
       const box = el("div", "comment");
-      box.append(el("strong", "", c.author + ": "), el("span", "", c.text));
+      box.append(el("strong", "", c.author + ": "), el("span", "", c.content));
       card.append(box);
     });
 
@@ -81,32 +117,32 @@ function render() {
     const input = el("input");
     input.placeholder = "Izoh yozing...";
     input.maxLength = 300;
+    input.dataset.post = post.id;
+    input.value = drafts[post.id] || "";
     form.append(input, el("button", "", "Yuborish"));
-    form.onsubmit = e => {
+    form.onsubmit = async e => {
       e.preventDefault();
-      const text = input.value.trim();
-      if (!text) return;
-      const author = document.getElementById("author").value.trim() || "Mehmon";
-      post.comments.push({ author, text });
-      save(); render();
+      const content = input.value.trim();
+      if (!content) return;
+      const author = $("author").value.trim() || "Mehmon";
+      input.value = "";
+      if (!await add("comments", { post_id: post.id, author, content })) input.value = content;
     };
     card.append(form);
     feed.append(card);
   });
 }
 
-document.getElementById("postForm").onsubmit = e => {
+$("postForm").onsubmit = async e => {
   e.preventDefault();
-  const author = document.getElementById("author").value.trim();
-  const content = document.getElementById("content");
-  const text = content.value.trim();
-  if (!author || !text) return;
-  posts.unshift({ author, text, date: new Date().toLocaleString(), liked: false, comments: [] });
-  content.value = "";
-  save(); render();
+  const author = $("author").value.trim();
+  const content = $("content").value.trim();
+  if (!author || !content) return;
+  if (await add("posts", { author, content })) $("content").value = "";
 };
 
-render();
+load();
+setInterval(load, 10000);
 </script>
 </body>
 </html>
